@@ -74,15 +74,19 @@ def obtener_poster_temporada(serie_id, num_temp, poster_default):
     except:
         return f"https://image.tmdb.org/t/p/w500{poster_default}" if poster_default else None
 
-# --- FUNCIÓN DE AVISO AUTOMÁTICO (12 AM): estrenos de hoy y de mañana ---
-async def tarea_diaria(context: ContextTypes.DEFAULT_TYPE):
+# --- AVISO AUTOMÁTICO (12 AM): estrenos de hoy y de mañana ---
+async def procesar_avisos(bot, solo_user_id=None):
+    """Manda los avisos de estrenos. Si solo_user_id viene, revisa solo a ese usuario.
+    Devuelve cuántos mensajes mandó."""
     hoy = hoy_local()
     manana = manana_local()
+    mandados = 0
     try:
-        usuarios = list(coleccion.find())
+        filtro = {"user_id": solo_user_id} if solo_user_id else {}
+        usuarios = list(coleccion.find(filtro))
     except Exception:
-        logger.exception("Error al conectar con Mongo en la tarea diaria")
-        return
+        logger.exception("Error al conectar con Mongo al procesar avisos")
+        return 0
 
     for user_data in usuarios:
         u_id = user_data['user_id']
@@ -111,10 +115,15 @@ async def tarea_diaria(context: ContextTypes.DEFAULT_TYPE):
 
                 img_url = obtener_poster_temporada(s['id'], num_t, det.get('poster_path'))
                 for texto in avisos:
-                    if img_url: await context.bot.send_photo(chat_id=u_id, photo=img_url, caption=texto)
-                    else: await context.bot.send_message(chat_id=u_id, text=texto)
+                    if img_url: await bot.send_photo(chat_id=u_id, photo=img_url, caption=texto)
+                    else: await bot.send_message(chat_id=u_id, text=texto)
+                    mandados += 1
             except Exception:
                 logger.exception(f"Error revisando estrenos de {s.get('name')} para el usuario {u_id}")
+    return mandados
+
+async def tarea_diaria(context: ContextTypes.DEFAULT_TYPE):
+    await procesar_avisos(context.bot)
 
 # --- COMANDOS ---
 
@@ -132,10 +141,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"¡Qué hacés {nombre_user}! Acá El ManijaTV 🍿.\n\n"
         "• /ver [serie] - Info del próximo estreno.\n"
-        "• /seguir [serie] - Guardar serie en tu lista.\n"
-        "• /borrar [serie] - Dejar de seguir una serie.\n"
+        "• /seguir [serie o peli] - Guardar en tu lista.\n"
+        "• /borrar [nombre] - Sacar algo de tu lista.\n"
         "• /revisar - Ver si hoy se estrena algo de tu lista.\n"
-        "• /lista - Ver todas las series que seguís.\n"
+        "• /lista - Ver tus series y películas guardadas.\n"
         "• /sinopsis [serie] - Leer una sinopsis de cualquier serie."
     )
 
@@ -189,9 +198,14 @@ async def ejecutar_accion(msg, u_id, accion, tipo, id_tmdb):
     if accion == "ver":
         await ver_serie(msg, id_tmdb)
     elif accion == "seg":
-        await seguir_serie(msg, u_id, id_tmdb)
+        if tipo == "movie":
+            await seguir_pelicula(msg, u_id, id_tmdb)
+        else:
+            await seguir_serie(msg, u_id, id_tmdb)
     elif accion == "sin":
         await sinopsis_titulo(msg, tipo, id_tmdb)
+    elif accion == "bor":
+        await borrar_item(msg, u_id, tipo, id_tmdb)
 
 # --- /ver ---
 async def ver(update, context):
@@ -239,9 +253,9 @@ async def ver_serie(msg, serie_id):
 async def seguir(update, context):
     nombre = " ".join(context.args)
     if not nombre:
-        await update.message.reply_text("Decime qué serie querés seguir.")
+        await update.message.reply_text("Decime qué serie o peli querés seguir.")
         return
-    await mostrar_opciones(update, "seg", nombre)
+    await mostrar_opciones(update, "seg", nombre, incluir_peliculas=True)
 
 async def seguir_serie(msg, u_id, serie_id):
     det = tmdb_json(f"https://api.themoviedb.org/3/tv/{serie_id}?api_key={API_KEY_TMDB}&language=es-ES")
@@ -264,29 +278,86 @@ async def seguir_serie(msg, u_id, serie_id):
     if img_url: await msg.reply_photo(photo=img_url, caption=texto)
     else: await msg.reply_text(texto)
 
+async def seguir_pelicula(msg, u_id, pelicula_id):
+    det = tmdb_json(f"https://api.themoviedb.org/3/movie/{pelicula_id}?api_key={API_KEY_TMDB}&language=es-ES")
+    nombre = det.get('title', 'Sin nombre')
+
+    user_data = coleccion.find_one({"user_id": u_id})
+    peliculas = user_data.get('peliculas', []) if user_data else []
+    if pelicula_id in [p['id'] for p in peliculas]:
+        await msg.reply_text(f"🎬 {nombre}\nEsa película ya está en tu lista.")
+        return
+
+    peliculas.append({'id': pelicula_id, 'name': nombre})
+    coleccion.update_one({"user_id": u_id}, {"$set": {"peliculas": peliculas}}, upsert=True)
+
+    poster = det.get('poster_path')
+    img_url = f"https://image.tmdb.org/t/p/w500{poster}" if poster else None
+    texto = f"🎬 {nombre}\n✅ Añadida a tu lista."
+    if img_url: await msg.reply_photo(photo=img_url, caption=texto)
+    else: await msg.reply_text(texto)
+
+# --- /borrar ---
+def items_de_lista(user_data):
+    """Lista unificada [(tipo, id, nombre)] con las series y películas del usuario."""
+    items = [('tv', s['id'], s['name']) for s in user_data.get('series', [])]
+    items += [('movie', p['id'], p['name']) for p in user_data.get('peliculas', [])]
+    return items
+
 async def borrar(update, context):
     nombre = " ".join(context.args)
-    if not nombre: return
+    if not nombre:
+        await update.message.reply_text("Decime qué querés sacar de tu lista.")
+        return
     u_id = str(update.effective_user.id)
     user_data = coleccion.find_one({"user_id": u_id})
-    if not user_data or not user_data.get('series'): return
+    items = items_de_lista(user_data) if user_data else []
+    if not items:
+        await update.message.reply_text("Tu lista está vacía.")
+        return
 
-    serie_tmdb = buscar_en_tmdb(nombre)
-    if serie_tmdb:
-        id_b = serie_tmdb['id']
-        nueva = [s for s in user_data['series'] if s['id'] != id_b]
-        if len(nueva) < len(user_data['series']):
-            coleccion.update_one({"user_id": u_id}, {"$set": {"series": nueva}})
-            await update.message.reply_text(f"📺 {serie_tmdb['name']}\n🗑️ Eliminado de tu lista.")
-            return
+    # 1) coincidencia por nombre dentro de tu propia lista
+    coincidencias = [i for i in items if nombre.lower() in i[2].lower()]
 
-    nueva = [s for s in user_data['series'] if nombre.lower() in s['name'].lower()]
-    if len(nueva) < len(user_data['series']):
-        nombre_real = nueva[0]['name'] if len(nueva) == 1 else nombre.capitalize()
-        coleccion.update_one({"user_id": u_id}, {"$set": {"series": [s for s in user_data['series'] if nombre.lower() not in s['name'].lower()]}})
-        await update.message.reply_text(f"📺 {nombre_real}\n🗑️ Eliminado de tu lista.")
-    else:
-        await update.message.reply_text("No está esa serie en tu lista.")
+    # 2) si no hay, buscar en TMDB por si lo escribiste en otro idioma
+    desde_tmdb = False
+    if not coincidencias:
+        desde_tmdb = True
+        por_clave = {(t, i): (t, i, n) for t, i, n in items}
+        for r in buscar_opciones(nombre, incluir_peliculas=True):
+            clave = (r['media_type'], r['id'])
+            if clave in por_clave:
+                coincidencias.append(por_clave[clave])
+
+    if not coincidencias:
+        await update.message.reply_text("No encontré eso en tu lista.")
+        return
+    # Coincidencia única por nombre: se borra directo.
+    # Si vino de la búsqueda en TMDB (menos exacta) o hay varias, se pide confirmar con botones.
+    if len(coincidencias) == 1 and not desde_tmdb:
+        tipo, item_id, _ = coincidencias[0]
+        await borrar_item(update.message, u_id, tipo, item_id)
+        return
+
+    botones = [
+        [InlineKeyboardButton(f"{'🎬' if t == 'movie' else '📺'} {n}", callback_data=f"bor:{t}:{i}")]
+        for t, i, n in coincidencias[:8]
+    ]
+    pregunta = "No está con ese nombre exacto. ¿Querés sacar alguna de estas?" if desde_tmdb else "Hay varias, elegí cuál sacar:"
+    await update.message.reply_text(pregunta, reply_markup=InlineKeyboardMarkup(botones))
+
+async def borrar_item(msg, u_id, tipo, item_id):
+    campo = 'series' if tipo == 'tv' else 'peliculas'
+    user_data = coleccion.find_one({"user_id": u_id})
+    lista = user_data.get(campo, []) if user_data else []
+    item = next((x for x in lista if x['id'] == item_id), None)
+    if not item:
+        await msg.reply_text("Eso ya no está en tu lista.")
+        return
+    nueva = [x for x in lista if x['id'] != item_id]
+    coleccion.update_one({"user_id": u_id}, {"$set": {campo: nueva}})
+    icono = "🎬" if tipo == 'movie' else "📺"
+    await msg.reply_text(f"{icono} {item['name']}\n🗑️ Eliminado de tu lista.")
 
 async def revisar_estrenos(update, context):
     u_id = str(update.effective_user.id)
@@ -319,11 +390,17 @@ async def revisar_estrenos(update, context):
 async def lista_seguimiento(update, context):
     u_id = str(update.effective_user.id)
     user_data = coleccion.find_one({"user_id": u_id})
-    if not user_data or not user_data.get('series'):
-        await update.message.reply_text("No hay ninguna serie en tu lista.")
+    series = user_data.get('series', []) if user_data else []
+    peliculas = user_data.get('peliculas', []) if user_data else []
+    if not series and not peliculas:
+        await update.message.reply_text("No hay nada en tu lista.")
         return
-    msg = "📋 **Tu lista de series:**\n\n" + "\n".join([f"• {s['name']}" for s in user_data['series']])
-    await update.message.reply_text(msg, parse_mode='Markdown')
+    partes = []
+    if series:
+        partes.append("📺 Series\n" + "\n".join(f"• {x['name']}" for x in series))
+    if peliculas:
+        partes.append("🎬 Películas\n" + "\n".join(f"• {x['name']}" for x in peliculas))
+    await update.message.reply_text("📋 Tu lista\n\n" + "\n\n".join(partes))
 
 async def desconocido(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
@@ -407,6 +484,17 @@ async def ver_usuarios(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         await update.message.reply_text(lista_msg, parse_mode='Markdown')
 
+async def probar_aviso(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Solo admin: corre el aviso de medianoche ahora, pero únicamente sobre TU lista."""
+    user_id = str(update.effective_user.id)
+    if user_id != ADMIN_ID:
+        await update.message.reply_text("No tenés permiso para hacer esto.")
+        return
+    await update.message.reply_text("Revisando tu lista...")
+    mandados = await procesar_avisos(context.bot, solo_user_id=user_id)
+    if mandados == 0:
+        await update.message.reply_text("No hay estrenos de hoy ni de mañana en tu lista.")
+
 # --- MANEJADOR GLOBAL DE ERRORES ---
 # Atrapa cualquier excepción no controlada que salte en un handler.
 # Antes: el bot se quedaba mudo y el error solo se veía escarbando en los logs.
@@ -449,8 +537,9 @@ if __name__ == '__main__':
     app.add_handler(CommandHandler("sinopsis", sinopsis))
     app.add_handler(CommandHandler("difundir", difundir))
     app.add_handler(CommandHandler("usuarios", ver_usuarios))
+    app.add_handler(CommandHandler("probar_aviso", probar_aviso))
 
-    app.add_handler(CallbackQueryHandler(elegir_opcion, pattern=r"^(ver|seg|sin):(tv|movie):\d+$"))
+    app.add_handler(CallbackQueryHandler(elegir_opcion, pattern=r"^(ver|seg|sin|bor):(tv|movie):\d+$"))
 
     app.add_handler(MessageHandler(filters.TEXT | filters.COMMAND, desconocido))
 

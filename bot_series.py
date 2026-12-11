@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 TOKEN_TELEGRAM = os.environ.get('TOKEN_TELEGRAM')
 API_KEY_TMDB = os.environ.get('API_KEY_TMDB')
 MONGO_URI = os.environ.get('MONGO_URI')
+PAIS_STREAMING = os.environ.get('PAIS_STREAMING', 'IL')  # país para ver dónde está disponible una película
 
 client = MongoClient(MONGO_URI)
 db = client['el_manija_db']
@@ -74,6 +75,27 @@ def obtener_poster_temporada(serie_id, num_temp, poster_default):
     except:
         return f"https://image.tmdb.org/t/p/w500{poster_default}" if poster_default else None
 
+# --- DISPONIBILIDAD DIGITAL DE PELÍCULAS (datos de JustWatch vía TMDB) ---
+def disponibilidad_pelicula(pelicula_id):
+    """Devuelve {'flatrate:8': 'Netflix', 'rent:2': 'Apple TV', ...} para el país configurado."""
+    res = tmdb_json(f"https://api.themoviedb.org/3/movie/{pelicula_id}/watch/providers?api_key={API_KEY_TMDB}")
+    pais = res.get('results', {}).get(PAIS_STREAMING, {})
+    disp = {}
+    for tipo in ('flatrate', 'rent', 'buy'):
+        for p in pais.get(tipo, []):
+            disp[f"{tipo}:{p['provider_id']}"] = p['provider_name']
+    return disp
+
+def texto_disponibilidad(disp, claves):
+    """Arma las líneas de streaming y de alquiler/compra para las claves indicadas."""
+    def unicos(xs): return list(dict.fromkeys(xs))
+    streaming = unicos([disp[k] for k in claves if k.startswith("flatrate:")])
+    pago = unicos([disp[k] for k in claves if k.startswith(("rent:", "buy:"))])
+    lineas = []
+    if streaming: lineas.append("📺 En streaming: " + ", ".join(streaming))
+    if pago: lineas.append("📦 Para alquilar o comprar: " + ", ".join(pago))
+    return "\n".join(lineas)
+
 # --- AVISO AUTOMÁTICO (12 AM): estrenos de hoy y de mañana ---
 async def procesar_avisos(bot, solo_user_id=None):
     """Manda los avisos de estrenos. Si solo_user_id viene, revisa solo a ese usuario.
@@ -120,6 +142,26 @@ async def procesar_avisos(bot, solo_user_id=None):
                     mandados += 1
             except Exception:
                 logger.exception(f"Error revisando estrenos de {s.get('name')} para el usuario {u_id}")
+
+        # Películas: avisa cuando aparece disponibilidad digital nueva
+        for p in user_data.get('peliculas', []):
+            try:
+                disp = disponibilidad_pelicula(p['id'])
+                previas = set(p.get('avisado') or [])
+                nuevas = [k for k in disp if k not in previas]
+                if not nuevas:
+                    continue
+                titulo = "🔔 ¡Ya está disponible!" if not previas else "🔔 Nueva opción para verla"
+                texto = f"🎬 {p['name']}\n{titulo}\n{texto_disponibilidad(disp, nuevas)}\n\nDatos de disponibilidad: JustWatch"
+                await bot.send_message(chat_id=u_id, text=texto)
+                mandados += 1
+                # update puntual sobre esa película, para no pisar cambios hechos mientras corría la tarea
+                coleccion.update_one(
+                    {"user_id": u_id, "peliculas.id": p['id']},
+                    {"$set": {"peliculas.$.avisado": sorted(previas | set(disp))}}
+                )
+            except Exception:
+                logger.exception(f"Error revisando disponibilidad de {p.get('name')} para el usuario {u_id}")
     return mandados
 
 async def tarea_diaria(context: ContextTypes.DEFAULT_TYPE):
@@ -288,12 +330,27 @@ async def seguir_pelicula(msg, u_id, pelicula_id):
         await msg.reply_text(f"🎬 {nombre}\nEsa película ya está en tu lista.")
         return
 
-    peliculas.append({'id': pelicula_id, 'name': nombre})
+    # Estado inicial: lo que ya está disponible hoy no se vuelve a avisar después
+    try:
+        disp = disponibilidad_pelicula(pelicula_id)
+    except Exception:
+        logger.exception(f"No pude consultar la disponibilidad de {nombre}")
+        disp = None
+
+    entrada = {'id': pelicula_id, 'name': nombre}
+    if disp is not None:
+        entrada['avisado'] = sorted(disp)
+    peliculas.append(entrada)
     coleccion.update_one({"user_id": u_id}, {"$set": {"peliculas": peliculas}}, upsert=True)
+
+    texto = f"🎬 {nombre}\n✅ Añadida a tu lista."
+    if disp:
+        texto += f"\n\nYa está disponible:\n{texto_disponibilidad(disp, list(disp))}\n\nDatos de disponibilidad: JustWatch"
+    elif disp is not None:
+        texto += "\n\nTodavía no está disponible digitalmente. Te aviso cuando aparezca."
 
     poster = det.get('poster_path')
     img_url = f"https://image.tmdb.org/t/p/w500{poster}" if poster else None
-    texto = f"🎬 {nombre}\n✅ Añadida a tu lista."
     if img_url: await msg.reply_photo(photo=img_url, caption=texto)
     else: await msg.reply_text(texto)
 
@@ -485,7 +542,7 @@ async def ver_usuarios(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(lista_msg, parse_mode='Markdown')
 
 async def probar_aviso(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Solo admin: corre el aviso de medianoche ahora, pero únicamente sobre TU lista."""
+    """Solo admin: corre el aviso de medianoche ahora, pero únicamente sobre TU lista (series y películas)."""
     user_id = str(update.effective_user.id)
     if user_id != ADMIN_ID:
         await update.message.reply_text("No tenés permiso para hacer esto.")
@@ -493,7 +550,7 @@ async def probar_aviso(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("Revisando tu lista...")
     mandados = await procesar_avisos(context.bot, solo_user_id=user_id)
     if mandados == 0:
-        await update.message.reply_text("No hay estrenos de hoy ni de mañana en tu lista.")
+        await update.message.reply_text("No hay novedades en tu lista (ni estrenos de series ni disponibilidad nueva de películas).")
 
 # --- MANEJADOR GLOBAL DE ERRORES ---
 # Atrapa cualquier excepción no controlada que salte en un handler.
